@@ -499,7 +499,7 @@ def sounding_summary(ndpas, associations, reports, pass_index, tag):
                 continue
             announced.append({"t": record["t"], "sounding_token": record["sounding_token"],
                               "stations": list(record["stations"])})
-        times = [a["t"] for a in announced]
+        times = np.array([a["t"] for a in announced])   # an array, so searchsorted is not O(n) per call
         answered = [set() for _ in announced]          # station addresses per announcement
         unannounced = 0
         per_station = {}
