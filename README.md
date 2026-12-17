@@ -9,6 +9,7 @@ V-matrix reconstruction is delegated to a modified fork of Wi-BFI, expected as a
 ## Core features
 * **Continuous pipeline.** Each capture chunk runs extraction (Stage 2), bearings (Stage 3), geometry and confidence (Stage 4); the live view redraws as records are appended.
 * **Per-packet decode.** Standard, Nc, Nr, width, codebook and grouping come from each frame's MIMO Control field, so one capture covers 2x1 to 4x4, Wi-Fi 5 and 6, without configuration. Reports are bucketed by `{transmitter}_{beamformer}_{Nr}x{Nc}@{bw}`.
+* **Sounding bookkeeping.** Each report's sounding token, and the AP's NDP Announcements with the stations they name, give per AP the soundings announced and, per station, how many the monitor holds a report for. This separates a sounding the AP never made from a report the monitor missed.
 * **Append-only logs as the only state.** Each stage writes once and resumes after the last line it processed.
 * **Capability-gated estimators.** MUSIC, SPICE, SAMV-2 and IAA on the BFI covariance (Itahara et al., IEEE Access 2022). Each declares its requirements; Stage 3 records whether it ran and why. Each solves its new reports once they meet its gate, and the others run on the same slice for comparison.
 * **Ranging.** RSSI to a distance band (±kσ) under one selected distance model: a measured fit of RSSI against distance (default) or a published model, IEEE 802.11ax TGax (residential, enterprise), ITU-R P.1238-13 / P.1411-13 or 3GPP TR 38.901 InH-Office. A one-time monitor check (a transmitter held 1 m from the monitor, `monitor_check.py`) gives the published models an effective transmit power in place of a stated maximum. Out-of-range readings are flagged, not extrapolated. An AP ranging itself uses the power its TPC Report element states when it sends one. Otherwise transmit power is a stated maximum from the client's Power Capability, the Country element or the host's regulatory domain.
@@ -38,7 +39,8 @@ V-matrix reconstruction is delegated to a modified fork of Wi-BFI, expected as a
     ├── 1_Stage1_Capture.sh              monitor-mode capture to rotating pcap chunks
     ├── 2_Stage2_Extraction.sh           per-chunk watcher: Stages 2-4 and the live view
     ├── observe.py                       Stage 2: frames to an appended observable log
-    │                                    (BFI reports, RSSI, beacons, Power Capability)
+    │                                    (BFI reports, RSSI, beacons, Power Capability,
+    │                                    NDP Announcements, association AIDs)
     ├── dispatch.py                      Stage 3: estimator selection, carry-until-gate
     │                                    slices, bearings with client RSSI
     ├── aoa.py                           AoD estimators and array diagnostics
@@ -120,6 +122,7 @@ repository:
 | `stage1/` | the capture chunks |
 | `stage2/observe.jsonl` + binary sidecar | observables per report and frame |
 | `stage3/solve.jsonl`, `solve.txt` | bearings per estimator and slice, with facts and client RSSI |
+| `stage3/sounding.jsonl` | per AP: soundings announced, and per station how many the monitor holds a report for |
 | `stage4/locate.jsonl` | range bands, anchor-relative angles, candidate positions |
 | `stage4/segments.jsonl` | reconciled segments: step, bearing, state |
 | `timing.jsonl`, `pipeline.log` | per-stage timing and log |

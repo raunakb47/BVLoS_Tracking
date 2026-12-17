@@ -10,9 +10,10 @@ Two readers feed it, each running only if the chunk holds anything for it.
 Beamforming reports come from Wi-BFI's main.py as a subprocess, so Wi-BFI stays
 a standalone tool and this module consumes its output contract rather than its
 internals; the cost is one interpreter start per feedback type per chunk, about
-88 ms. Beacons and Probe Responses are parsed here: the body is a fixed 12-byte
-prefix then information elements, so a chunk with no beacons costs nothing
-rather than failing on a missing tool.
+88 ms. Beacons, Probe Responses, (Re)Association Requests and Responses and
+NDP Announcements are parsed here: each is a fixed layout or a fixed prefix
+then information elements, so a chunk with none costs nothing rather than
+failing on a missing tool.
 
 Frames the card flagged as failing FCS are dropped. The CRC failure invalidates
 the frame body, including the addresses identifying whose reading it was;
@@ -50,11 +51,26 @@ _IE_START_ASSOC = _MGMT_HEADER_LEN + 4
 _IE_START_REASSOC = _MGMT_HEADER_LEN + 10
 
 _SUBTYPE_ASSOC_REQUEST = 0
+_SUBTYPE_ASSOC_RESPONSE = 1
 _SUBTYPE_REASSOC_REQUEST = 2
+_SUBTYPE_REASSOC_RESPONSE = 3
 _SUBTYPE_BEACON = 8
 _SUBTYPE_PROBE_RESPONSE = 5
 _SUBTYPE_ACTION = 13
 _SUBTYPE_ACTION_NO_ACK = 14
+
+# NDP Announcement: Control frame (type 1), subtype 5, so Frame Control's
+# first byte is 0x54. FC(2) Duration(2) RA(6) TA(6), then the Sounding Dialog
+# Token byte and the STA Info list. Token byte: B0-B1 the announcement variant
+# (0 VHT, 1 Ranging, 2 HE, 3 EHT), B2-B7 the token number, which the reports
+# answering this sounding carry in their MIMO Control field.
+_FC_NDP_ANNOUNCEMENT = 0x54
+_NDPA_STA_INFO_START = 17
+_NDPA_VARIANTS = {0: "VHT", 1: "ranging", 2: "HE", 3: "EHT"}
+# STA Info size: 2 bytes in a VHT announcement, 4 in HE and EHT. AID11 2047
+# marks an HE entry carrying the disallowed subchannel bitmap, not a station.
+_NDPA_STA_INFO_BYTES = {"VHT": 2, "HE": 4, "EHT": 4}
+_AID_DISALLOWED_SUBCHANNELS = 2047
 
 _IE_SSID = 0
 _IE_DS_PARAMETER_SET = 3
@@ -189,11 +205,81 @@ def _power_capability(frame, subtype, capture_reader, buf, timestamp):
             "freq_mhz": capture_reader.radiotap_channel_mhz(buf)}
 
 
+def _ndp_announcement(frame, capture_reader, buf, timestamp):
+    """
+    An ndpa record from an NDP Announcement, else None: the sounding an AP
+    announced, its token and the stations it asked for feedback.
+
+    The transmitter address of a VHT announcement may have its
+    individual/group bit set to signal bandwidth; it is cleared so the address
+    is the AP's. A Ranging announcement asks for no beamforming feedback and is
+    recorded with no stations.
+
+    STA Info fields (bit masks as Wireshark's dissector): VHT B0-B11 AID12,
+    B12 Feedback Type (MU when set), B13-B15 Nc Index. HE and EHT B0-B10
+    AID11; HE also B25-B26 Feedback Type And Ng, recorded as read, and
+    B29-B31 Nc.
+    """
+    if capture_reader.radiotap_bad_fcs(buf):
+        return None
+    end = len(frame) - (4 if capture_reader.radiotap_fcs_at_end(buf) else 0)
+    if end < _NDPA_STA_INFO_START:
+        return None
+    token_byte = frame[16]
+    variant = _NDPA_VARIANTS[token_byte & 0x03]
+    transmitter = bytes([frame[10] & 0xFE]) + frame[11:16]
+    stations = []
+    size = _NDPA_STA_INFO_BYTES.get(variant)
+    if size:
+        for offset in range(_NDPA_STA_INFO_START, end - size + 1, size):
+            if variant == "VHT":
+                info = struct.unpack_from("<H", frame, offset)[0]
+                stations.append({"aid": info & 0x0FFF,
+                                 "feedback": "MU" if info & 0x1000 else "SU",
+                                 "nc": (info >> 13) + 1})
+                continue
+            info = struct.unpack_from("<I", frame, offset)[0]
+            aid = info & 0x07FF
+            if aid == _AID_DISALLOWED_SUBCHANNELS:
+                continue
+            station = {"aid": aid}
+            if variant == "HE":
+                station["feedback_type_and_ng"] = (info >> 25) & 0x3
+                station["nc"] = (info >> 29) + 1
+            stations.append(station)
+    return {"kind": "ndpa", "t": timestamp,
+            "transmitter": _mac(transmitter), "receiver": _mac(frame[4:10]),
+            # An announcement to one station may address it directly.
+            "receiver_individual": not frame[4] & 0x01,
+            "variant": variant, "sounding_token": token_byte >> 2,
+            "stations": stations,
+            "freq_mhz": capture_reader.radiotap_channel_mhz(buf)}
+
+
+def _association(frame, subtype, capture_reader, buf, timestamp):
+    """
+    An association record from a successful (Re)Association Response, else
+    None: the AID the AP gave a station, by which an NDP Announcement names it.
+    Body: Capability(2) Status Code(2) AID(2); the two top bits of the AID
+    field are set and carry no value.
+    """
+    if len(frame) < _MGMT_HEADER_LEN + 6 or capture_reader.radiotap_bad_fcs(buf):
+        return None
+    status, aid = struct.unpack_from("<HH", frame, _MGMT_HEADER_LEN + 2)
+    if status != 0:
+        return None
+    return {"kind": "association", "t": timestamp,
+            "station": _mac(frame[4:10]), "bssid": _mac(frame[16:22]),
+            "transmitter": _mac(frame[10:16]), "aid": aid & 0x3FFF,
+            "reassociation": subtype == _SUBTYPE_REASSOC_RESPONSE}
+
+
 def scan_chunk(path, capture_reader):
     """
     One walk over the chunk, returning (feedback types present, beacon
-    records). Power Capability records from (Re)Association Requests ride in
-    the second list.
+    records). Power Capability records from (Re)Association Requests, NDP
+    Announcements and successful (Re)Association Responses ride in the second
+    list.
 
     The feedback types let the extractor run only for a type that has frames;
     an empty run still pays the interpreter start. Combining both answers in one
@@ -209,6 +295,11 @@ def scan_chunk(path, capture_reader):
             continue
         radiotap_len = struct.unpack_from("<H", buf, 2)[0]
         frame = buf[radiotap_len:]
+        if frame[:1] == bytes([_FC_NDP_ANNOUNCEMENT]):
+            record = _ndp_announcement(frame, capture_reader, buf, timestamp)
+            if record is not None:
+                beacons.append(record)
+            continue
         # Management header plus an Action frame's category and action code;
         # the beacon branch needs more and checks for itself.
         if len(frame) < _MGMT_HEADER_LEN + 2:
@@ -227,6 +318,12 @@ def scan_chunk(path, capture_reader):
                     frame, capture_reader.STANDARD_FOR_CATEGORY[category])
                 if reported is not None:
                     feedback_present.add(reported)
+            continue
+
+        if subtype in (_SUBTYPE_ASSOC_RESPONSE, _SUBTYPE_REASSOC_RESPONSE):
+            record = _association(frame, subtype, capture_reader, buf, timestamp)
+            if record is not None:
+                beacons.append(record)
             continue
 
         if subtype in (_SUBTYPE_ASSOC_REQUEST, _SUBTYPE_REASSOC_REQUEST):
@@ -351,6 +448,14 @@ def bfi_records(pcap_path, wibfi_dir, scratch, feedback_types):
                     "rssi": None if rssi is None else float(rssi),
                     "chains": [float(c) for c in chains],
                     "stream_snr": [float(s) for s in stream_snr],
+                    # Sounding bookkeeping from MIMO Control; None from a
+                    # Wi-BFI that does not report them.
+                    "sounding_token": meta.get("sounding_token"),
+                    "frame_feedback_type": meta.get("frame_feedback_type"),
+                    "remaining_segments": meta.get("remaining_segments"),
+                    "first_segment": meta.get("first_segment"),
+                    "ru_start": meta.get("ru_start"),
+                    "ru_end": meta.get("ru_end"),
                 }, v_matrix
 
 
@@ -369,7 +474,8 @@ def observe(pcap_path, log_prefix, wibfi_dir):
     started = time.perf_counter()
     capture_reader = _import_capture_reader(wibfi_dir)
     jsonl_path, bin_path = log_prefix + ".jsonl", log_prefix + ".bin"
-    counts = {"bfi": 0, "beacon": 0, "probe_response": 0, "power_capability": 0}
+    counts = {"bfi": 0, "beacon": 0, "probe_response": 0, "power_capability": 0,
+              "ndpa": 0, "association": 0}
     timing = {}
 
     with tempfile.TemporaryDirectory() as scratch, \
