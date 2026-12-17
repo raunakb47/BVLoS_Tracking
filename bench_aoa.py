@@ -151,12 +151,6 @@ def main():
     passed.append(_report("music", err < 4.0,
                           f"{[round(x, 1) for x in got]} vs {sorted(truth)}, {err:.2f} deg"))
 
-    r = aoa.esprit(c, ula4, lam0, n_sources=2)
-    got = sorted(np.degrees(a) for a, _ in r["candidates_rad"])
-    err = max(abs(a - b) for a, b in zip(sorted(truth), got))
-    passed.append(_report("esprit", err < 6.0,
-                          f"{[round(x, 1) for x in got]} vs {sorted(truth)}, {err:.2f} deg"))
-
     for name in ("spice", "samv2", "iaa"):
         spec = aoa.ESTIMATORS[name]
         r = spec["function"](c, ula4, lam0, **spec["params"])
@@ -171,13 +165,8 @@ def main():
     passed.append(_report("joint_aod_delay finds a true bearing", err < 8.0,
                           f"strongest {[round(x, 1) for x in got[:2]]} vs {sorted(truth)}"))
 
-    print("\ngeometry refusals -- a method must decline what it cannot do")
+    print("\ngeometry checks")
     sparse = np.stack([[0.0, 0.0], [0.031, 0.0], [0.077, 0.0], [0.11, 0.0]])
-    try:
-        aoa.esprit(c, sparse, lam0, n_sources=1)
-        passed.append(_report("esprit refuses a non-uniform array", False, "it did not"))
-    except ValueError as exc:
-        passed.append(_report("esprit refuses a non-uniform array", True, str(exc)))
     ok = not aoa.is_uniform_linear(sparse) and aoa.is_uniform_linear(ula4)
     passed.append(_report("is_uniform_linear discriminates", ok,
                           "uniform accepted, irregular rejected"))

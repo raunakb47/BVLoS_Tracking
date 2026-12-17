@@ -45,8 +45,9 @@ def is_uniform_linear(positions_m, tolerance=1e-9):
     """
     True when positions are collinear and equally spaced.
 
-    Required by ESPRIT's shift invariance and by spatial smoothing. Checked so
-    those methods can refuse geometry they cannot handle.
+    Required by spatial smoothing and by any estimator that declares
+    needs_uniform_linear. Checked so those can refuse geometry they cannot
+    handle.
     """
     p = np.asarray(positions_m, dtype=float)
     if len(p) < 2:
@@ -267,48 +268,6 @@ def music(covariance, positions_m, wavelength_m, n_sources=None,
     denominator = np.einsum('gi,gi->g', projected, projected.conj()).real
     spectrum = 1.0 / np.maximum(denominator, 1e-300)
     return _result("music", grid_rad, spectrum, descending, n_sources)
-
-
-def esprit(covariance, positions_m, wavelength_m, n_sources=None,
-           n_snapshots=1, grid_rad=None):
-    """
-    ESPRIT on the BFI covariance. Closed form, no grid.
-
-    Requires a uniform linear array: it rests on one sub-array being a rigid
-    translation of another. Refused otherwise rather than approximated.
-
-    The returned spectrum is spikes on the shared grid, for a common result
-    shape; the angles themselves are exact.
-    """
-    positions = np.asarray(positions_m, dtype=float)
-    if not is_uniform_linear(positions):
-        raise ValueError("esprit requires a uniform linear array")
-    if grid_rad is None:
-        grid_rad = np.linspace(-np.pi / 2, np.pi / 2, 1801)
-
-    spacing = float(np.linalg.norm(positions[1] - positions[0]))
-    c = np.asarray(covariance)
-    values, vectors = np.linalg.eigh(c)
-    descending = values[::-1]
-    if n_sources is None:
-        n_sources = max(1, mdl_source_count(descending, n_snapshots,
-                                            max_sources=len(values) - 1))
-    n_sources = int(np.clip(n_sources, 1, len(values) - 1))
-
-    signal = vectors[:, -n_sources:]
-    upper, lower = signal[:-1, :], signal[1:, :]
-    psi = np.linalg.pinv(upper) @ lower
-    # a_{m+1}/a_m = exp(+j 2 pi d sin(phi) / lambda) under this module's sign
-    # convention, so the rotation's argument carries sin(phi) directly.
-    phases = np.angle(np.linalg.eigvals(psi))
-    sines = np.clip(phases * wavelength_m / (2 * np.pi * spacing), -1.0, 1.0)
-    angles = np.arcsin(sines)
-
-    spectrum = np.zeros_like(grid_rad)
-    for angle in angles:
-        spectrum[np.argmin(np.abs(grid_rad - angle))] += 1.0
-    return _result("esprit", grid_rad, spectrum, descending, n_sources,
-                   {"candidates_rad": [(float(a), 1.0) for a in np.sort(angles)]})
 
 
 def _grid_dictionary(covariance, positions_m, wavelength_m, grid_rad):
@@ -534,18 +493,6 @@ ESTIMATORS = {
         "uses_frequency_dimension": False,
         "reference": "Schmidt 1986; Itahara et al., IEEE Access 2022 (BFI form)",
     },
-    # Off the active set, kept for trial: ULA only, and shares eigh(C) with
-    # music. Restore the entry to enable it.
-    # "esprit": {
-    #     "function": esprit,
-    #     "input": "covariance",
-    #     "needs_uniform_linear": True,
-    #     "needs_geometry": True,
-    #     "min_reports": 1,
-    #     "handles_coherent": False,
-    #     "uses_frequency_dimension": False,
-    #     "reference": "Roy & Kailath, IEEE Trans. ASSP 37(7):984-995, 1989",
-    # },
     "spice": {
         "function": spice,
         "input": "covariance",

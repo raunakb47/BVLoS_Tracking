@@ -9,7 +9,8 @@ so the page redraws each device as soon as locate.py appends its fix.
                           byte offset N: {"next": offset, "records": [...]}
   GET /segments?from=N    the same for <session>/stage4/segments.jsonl
                           (confidence.py): one line per segment state
-  GET /meta               session name and the ranging settings in force
+  GET /meta               session name, the ranging settings, and the
+                          estimator groups and live estimators in force
 
 The page polls /records with the offset it last received, so each line is
 sent once and a reload replays the session from its start. Nothing here
@@ -56,7 +57,10 @@ def handler_for(session_dir, environ):
     meta = {"session": os.path.basename(os.path.abspath(session_dir)),
             "path_loss_model": environ.get("PATH_LOSS_MODEL"),
             "range_sigma_k": environ.get("RANGE_SIGMA_K"),
-            "anchor_mac": environ.get("ANCHOR_MAC") or None}
+            "anchor_mac": environ.get("ANCHOR_MAC") or None,
+            # The page grades agreement against the groups in force.
+            "conf_groups": environ.get("CONF_GROUPS"),
+            "live_estimators": environ.get("LIVE_ESTIMATORS")}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send(self, body, content_type):
@@ -102,7 +106,8 @@ def serve(session_dir, port, host="127.0.0.1", environ=None):
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("usage: render.py <session_dir> <port>\n"
-              "  env: RENDER_HOST, PATH_LOSS_MODEL, RANGE_SIGMA_K, ANCHOR_MAC",
+              "  env: RENDER_HOST, PATH_LOSS_MODEL, RANGE_SIGMA_K, ANCHOR_MAC,\n"
+              "       CONF_GROUPS, LIVE_ESTIMATORS",
               file=sys.stderr)
         raise SystemExit(2)
     serve(sys.argv[1], int(sys.argv[2]), os.environ.get("RENDER_HOST", "127.0.0.1"))

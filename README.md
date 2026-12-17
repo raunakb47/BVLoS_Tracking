@@ -14,7 +14,7 @@ V-matrix reconstruction is delegated to a modified fork of Wi-BFI, expected as a
 * **Ranging.** RSSI to a distance band (±kσ) under one selected distance model: a measured fit of RSSI against distance (default) or a published model, IEEE 802.11ax TGax (residential, enterprise), ITU-R P.1238-13 / P.1411-13 or 3GPP TR 38.901 InH-Office. A one-time monitor check (a transmitter held 1 m from the monitor, `monitor_check.py`) gives the published models an effective transmit power in place of a stated maximum. Out-of-range readings are flagged, not extrapolated. An AP ranging itself uses the power its TPC Report element states when it sends one. Otherwise transmit power is a stated maximum from the client's Power Capability, the Country element or the host's regulatory domain.
 * **Geometry from measured angles only.** Without an anchor, bearings stay in the AP's array frame. With the monitor host's associated interface as anchor (`ANCHOR_MAC`), positions are the bearing ray crossing the RSSI ring around the monitor. No world orientation is assumed; both mirror scenes are kept.
 * **Confidence reconciliation.** Each track segment is graded by how many independent estimator groups agree on one direction (1 red, 2 amber, 3 green; dotted on a tie) and revised at most once by a longer covering slice. All rules are set in `config.env`.
-* **Live view.** Local web page: trajectory, bearing track, rays and AP array frame, with range bands and bearing history.
+* **Live view.** Local web page: trajectory, bearing track, rays and AP array frame, with range bands.
 * **Benches.** `bench_aoa.py` (recovery of known angles) and `bench_precision.py` (repeatability on real data).
 
 **Limitations.**
