@@ -34,7 +34,8 @@ echo "[*] Capture filter: ${CAPTURE_FILTER}"
 #     restart cannot collide with an earlier filename. '%S' (seconds within the
 #     minute) wraps every 60 s and does collide if Stage 2 falls a minute behind.
 # CAPTURE_FILTER  BPF filter (config.env) keeping the two Compressed
-#     Beamforming Action categories plus Beacon and Probe Response, so a busy
+#     Beamforming Action categories, NDP Announcements, Beacon, Probe
+#     Response and (Re)Association Request and Response, so a busy
 #     environment's other traffic is dropped in the kernel rather than written
 #     to disk and discarded in Stage 2.
 #

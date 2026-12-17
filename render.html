@@ -3,17 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BVLoS Stage 4</title>
+<title>BVLoS live view</title>
 <!--
   Live view of <session>/stage4/locate.jsonl and segments.jsonl, served by
   render.py.
 
   Draws only what Stage 4 measured. Nothing is oriented to the world or to
-  north. Track "reconciled" (the default once confidence.py has written
-  segments) draws each segment's reconciled bearing coloured by the number of
-  estimator groups backing it: 1 red, 2 amber, 3 green; dotted where two
-  directions tie; faint while provisional. Any other track choice draws the
-  raw per-estimator fixes.
+  north. Track "Reconciled" (the default once confidence.py has written
+  segments) draws each segment's reconciled bearing coloured by its agreement
+  grade: green for full agreement (every estimator group in CONF_GROUPS
+  backs it), red for one group, amber for partial agreement in between;
+  dotted where two directions tie; faint while provisional. Any other track
+  choice draws the raw per-estimator bearings.
 
   Trajectory (needs an anchor): monitor at the origin, metres, the x axis
   from the AP to the monitor as the anchor measured it. Each point is a BFI
@@ -94,8 +95,8 @@ tr.dev[aria-selected="true"] td { background: var(--grid); }
 </head>
 <body>
 <header>
-  <h1>BVLoS Stage 4</h1>
-  <span class="meta" id="session">connecting…</span>
+  <h1>BVLoS live view</h1>
+  <span class="meta" id="session">Connecting…</span>
   <span class="meta" id="latest"></span>
   <span class="meta" id="live"></span>
 </header>
@@ -105,8 +106,8 @@ tr.dev[aria-selected="true"] td { background: var(--grid); }
       <label class="rot">AP <select id="ap"></select></label>
       <div class="seg" role="group" aria-label="View">
         <button data-view="track" aria-pressed="false">Trajectory</button>
-        <button data-view="bearing" aria-pressed="false">Bearing track</button>
-        <button data-view="anchor" aria-pressed="true">Rays</button>
+        <button data-view="bearing" aria-pressed="true">Bearing track</button>
+        <button data-view="anchor" aria-pressed="false">Rays</button>
         <button data-view="array" aria-pressed="false">AP array</button>
       </div>
       <div class="seg" role="group" aria-label="Scene" id="scene-group">
@@ -125,7 +126,7 @@ tr.dev[aria-selected="true"] td { background: var(--grid); }
   <div class="side">
     <section>
       <h2>Devices</h2>
-      <table><thead><tr><th>Device</th><th>AP</th><th>Age</th><th>Fixes</th></tr></thead>
+      <table><thead><tr><th>Device</th><th>AP</th><th>Age</th><th>Segments</th></tr></thead>
         <tbody id="devices"></tbody></table>
       <p class="note">Age is behind the newest data in the log (capture clock). Select a row to focus it; select it again for all.</p>
     </section>
@@ -134,18 +135,13 @@ tr.dev[aria-selected="true"] td { background: var(--grid); }
       <svg id="ranges" viewBox="0 0 360 40"></svg>
       <p class="note" id="range-note"></p>
     </section>
-    <section>
-      <h2 id="hist-title">Bearing history</h2>
-      <svg id="history" viewBox="0 0 360 160"></svg>
-      <p class="note">AP array bearing (−90° to 90°) of every hypothesis since capture start, per estimator.</p>
-    </section>
   </div>
 </main>
 <script>
 "use strict";
 const NS = "http://www.w3.org/2000/svg";
-const EST_ORDER = ["spice", "samv2", "iaa", "music", "joint_aod_delay", "esprit"];
-const state = { offset: 0, segOffset: 0, segments: 0, devices: new Map(), latestT: null, firstT: null, view: "array",
+const EST_ORDER = ["spice", "samv2", "iaa", "music"];
+const state = { offset: 0, segOffset: 0, segments: 0, devices: new Map(), latestT: null, firstT: null, view: "bearing",
   viewChosen: false, scene: "both", rot: 0, focus: null, lastPoll: null, meta: {} };
 
 function el(tag, attrs, parent) {
@@ -189,7 +185,30 @@ function ingestSegment(rec) {
   if (!dev.segments.has(rec.slice_id)) state.segments++;
   dev.segments.set(rec.slice_id, rec);
 }
-function stepColor(step) { return step ? `var(--s${Math.min(step, 3)})` : "var(--muted)"; }
+// Estimator groups in force: CONF_GROUPS, with each live estimator it does
+// not list as a group of its own (confidence.group_of). Full agreement is a
+// segment backed by all of them.
+function confGroups() {
+  const groups = new Map();
+  for (const part of (state.meta.conf_groups || "").split(";")) {
+    const [name, members] = part.split("=");
+    if (name && name.trim() && members)
+      groups.set(name.trim(), members.split(",").map(m => m.trim()).filter(Boolean));
+  }
+  const listed = new Set([...groups.values()].flat());
+  for (const e of (state.meta.live_estimators || "").split(/\s+/).filter(Boolean))
+    if (!listed.has(e)) groups.set(e, [e]);
+  return groups;
+}
+function gradeOf(step) {
+  const total = confGroups().size || 3;
+  if (!step) return null;
+  return step >= total ? "full" : step === 1 ? "one" : "partial";
+}
+function stepColor(step) {
+  const grade = gradeOf(step);
+  return grade === "full" ? "var(--s3)" : grade === "partial" ? "var(--s2)" : grade === "one" ? "var(--s1)" : "var(--muted)";
+}
 
 // Each AP has its own array frame, so the map shows one AP at a time.
 function apsSeen() {
@@ -249,7 +268,7 @@ function drawMap() {
     track.toggleAttribute("hidden", state.view !== "bearing");
     map.replaceChildren(); track.replaceChildren();
     if (state.view === "track") drawTrajectory(map, note); else drawBearingTrack(track, note);
-    if (state.est !== "reconciled") note.push("Raw per-estimator fixes, not reconciled.");
+    if (state.est !== "reconciled") note.push("Raw per-estimator bearings, not reconciled.");
     document.getElementById("map-note").textContent = note.join(" ");
     return;
   }
@@ -319,7 +338,7 @@ function drawRays() {
     }
     el("rect", { x: monX - 2.5, y: -2.5, width: 5, height: 5, fill: "var(--mon)" }, g);
     el("text", { x: monX, y: -5, "font-size": 5, fill: "var(--mon)", "text-anchor": "middle",
-      transform: `rotate(${state.rot} ${monX} -5)` }, g).textContent = r != null ? "monitor" : "monitor (distance unknown)";
+      transform: `rotate(${state.rot} ${monX} -5)` }, g).textContent = r != null ? "Monitor" : "Monitor (distance unknown)";
 
     // Hypothesis rays.
     let drawn = 0;
@@ -347,7 +366,7 @@ function drawRays() {
         }
       }
     }
-    if (!hasAnchor()) note.push("No anchor fix yet: set ANCHOR_MAC to the monitor host's associated interface, or use the AP array view.");
+    if (!hasAnchor()) note.push("No anchor bearing yet: set ANCHOR_MAC to the monitor host's associated interface, or use the AP array view.");
     note.push("Reference: AP → monitor, measured. Not north.");
     if (!scale) note.push("No AP range yet, so no distances: rays show direction only.");
     else note.push("Thick segments: along the ray where the client's range from the monitor holds.");
@@ -378,7 +397,7 @@ function drawRays() {
   el("circle", { cx: 0, cy: 0, r: 3, fill: "var(--ap)" }, g);
   el("text", { x: 0, y: 9, "font-size": 5, fill: "var(--ink)", "text-anchor": "middle",
     transform: `rotate(${state.rot} 0 9)` }, g).textContent = "AP";
-  note.push("Raw per-estimator fixes, not reconciled.");
+  note.push("Raw per-estimator bearings, not reconciled.");
   document.getElementById("map-note").textContent = note.join(" ");
 }
 
@@ -443,7 +462,7 @@ function drawTrajectory(svg, note) {
   for (const { fixes } of per) for (const f of fixes) for (const p of f.points || [])
     if (scenes.includes(p.scene)) pts.push(p);
   if (!pts.length || apR == null) {
-    note.push("No positions yet: a trajectory needs an anchor fix, the AP's range from the monitor and the client's.");
+    note.push("No positions yet: a trajectory needs an anchor bearing, the AP's range from the monitor and the client's.");
     return;
   }
   const xs = pts.map(p => p.x_m).concat([0, -apR]), ys = pts.map(p => p.y_m).concat([0]);
@@ -498,19 +517,19 @@ function drawTrajectory(svg, note) {
       el("circle", { cx: X(last.x_m), cy: Y(last.y_m), r: 2.4, fill: "none", stroke: "var(--ink)", "stroke-width": 0.6 }, g);
       el("text", { x: X(last.x_m), y: Y(last.y_m) + 5.5, "font-size": 3.5, fill: "var(--ink)", "text-anchor": "middle",
         transform: up(X(last.x_m), Y(last.y_m) + 5.5) }, g).textContent =
-        devices.length > 1 ? d.id.slice(-5) : `now (${fmt(state.latestT - last.fix.t_last, 0)} s)`;
+        devices.length > 1 ? d.id.slice(-5) : `Now (${fmt(state.latestT - last.fix.t_last, 0)} s)`;
     }
   }
   // AP and monitor
   el("rect", { x: X(-apR) - 2, y: Y(0) - 2, width: 4, height: 4, fill: "var(--panel)", stroke: "var(--ap)", "stroke-width": 0.7 }, g);
   el("text", { x: X(-apR) + 3, y: Y(0) + 1.3, "font-size": 4, fill: "var(--ink)", transform: up(X(-apR) + 3, Y(0) + 1.3) }, g).textContent = "AP";
   el("path", { d: `M ${X(0)} ${Y(0) - 2.4} L ${X(0) + 2.2} ${Y(0) + 1.6} L ${X(0) - 2.2} ${Y(0) + 1.6} Z`, fill: "var(--mon)" }, g);
-  el("text", { x: X(0) + 3, y: Y(0) + 1.3, "font-size": 4, fill: "var(--mon)", transform: up(X(0) + 3, Y(0) + 1.3) }, g).textContent = "monitor";
+  el("text", { x: X(0) + 3, y: Y(0) + 1.3, "font-size": 4, fill: "var(--mon)", transform: up(X(0) + 3, Y(0) + 1.3) }, g).textContent = "Monitor";
   note.push("Monitor at the origin, metres. The x axis points from the AP to the monitor, as the anchor measured it; it is not north.");
   note.push("Each point: the BFI bearing ray from the AP crossing the client's RSSI range about the monitor (median).");
   note.push(`${nTracks} branch${nTracks === 1 ? "" : "es"}: the array mirror and the two ring crossings stay separate until the data merges them. ✕ marks a ray that misses the range ring (closest approach).`);
   if (state.scene === "both") note.push("Dashed: scene B, the mirror image across the AP–monitor line.");
-  if (state.est === "reconciled") note.push("Arrow colour: estimator groups backing the segment's bearing. Dotted: two directions tie. Faint: provisional, until the longer slice covering it arrives.");
+  if (state.est === "reconciled") note.push("Arrow colour: agreement grade of the segment's bearing. Dotted: two directions tie. Faint: provisional, until its extended span arrives.");
 }
 
 function drawBearingTrack(svg, note) {
@@ -563,7 +582,7 @@ function drawBearingTrack(svg, note) {
         "stroke-width": 1.2, "stroke-opacity": 0.8 }, svg);
   }
   note.push("Bearing at the AP's array (0° = broadside) against capture time, as extracted from the BFI reports.");
-  if (state.est === "reconciled") note.push("Dots: each segment's reconciled bearing, coloured by the estimator groups backing it; two dots where directions tie.");
+  if (state.est === "reconciled") note.push("Dots: each segment's reconciled bearing, coloured by its agreement grade; two dots where directions tie.");
   else note.push("Dots: every candidate, opacity relative to that fix's strongest; line: each fix's strongest candidate.");
   if (devices.length > 1) note.push("Several devices share this AP: select one in the list to follow it alone.");
 }
@@ -572,14 +591,21 @@ function drawLegend() {
   if (state.est === "reconciled" && (state.view === "track" || state.view === "bearing")) {
     const box = document.getElementById("legend");
     box.replaceChildren();
-    for (const [step, text] of [[1, "1 group"], [2, "2 groups"], [3, "3 groups agree"]]) {
+    const groups = confGroups(), total = groups.size || 3;
+    const grades = [[total, `Full agreement (${total} groups)`]];
+    if (total > 2) grades.push([2, total === 3 ? "Partial agreement (2 groups)"
+      : `Partial agreement (2 to ${total - 1} groups)`]);
+    grades.push([1, "One group"]);
+    for (const [step, text] of grades) {
       const span = document.createElement("span");
       span.innerHTML = `<i style="background:${stepColor(step)}"></i>${text}`;
       box.appendChild(span);
     }
-    const span = document.createElement("span");
-    span.textContent = "groups: subspace (music) · covariance fit (spice) · weighted LS (samv2, iaa)";
-    box.appendChild(span);
+    if (groups.size) {
+      const span = document.createElement("span");
+      span.textContent = "Groups: " + [...groups].map(([g, m]) => `${g} (${m.join(", ")})`).join(" · ");
+      box.appendChild(span);
+    }
     return;
   }
   const seen = new Set();
@@ -593,7 +619,7 @@ function drawLegend() {
   }
   if (seen.size) {
     const span = document.createElement("span");
-    span.textContent = "opacity: strength relative to that fix's strongest";
+    span.textContent = "Opacity: strength relative to that bearing's strongest candidate";
     box.appendChild(span);
   }
 }
@@ -608,7 +634,7 @@ function drawDevices() {
     tr.setAttribute("aria-selected", state.focus === d.id);
     const age = state.latestT - d.newest.t_last;
     tr.innerHTML = `<td class="mono">${d.id}</td><td class="mono">${d.beamformer.slice(-8)}</td>` +
-      `<td>${fmt(age, 0)} s</td><td>${d.fixes.length}</td>`;
+      `<td>${fmt(age, 0)} s</td><td>${d.segments ? d.segments.size : 0}</td>`;
     tr.onclick = () => {
       state.focus = state.focus === d.id ? null : d.id;
       if (state.focus) { state.ap = d.beamformer; state.apChosen = true; }
@@ -644,10 +670,10 @@ function drawRanges() {
       stroke: "var(--line)", "stroke-width": 2 }, svg);
     if (b.near_m == null && b.median_m == null && b.far_m == null) {
       el("text", { x: x0 + 4, y: y + 4, "font-size": 9, fill: "var(--muted)" }, svg).textContent =
-        b.outside === "above" ? `beyond ${b.valid_m[1]} m (model range)` :
-        b.outside === "below" ? `under ${b.valid_m[0]} m (model range)` :
-        b.outside === "frequency" ? "frequency outside model" :
-        b.power_source == null && b.loss_db == null ? "no transmit power known" : "no range";
+        b.outside === "above" ? `Beyond ${b.valid_m[1]} m (model range)` :
+        b.outside === "below" ? `Under ${b.valid_m[0]} m (model range)` :
+        b.outside === "frequency" ? "Frequency outside model" :
+        b.power_source == null && b.loss_db == null ? "No transmit power known" : "No range";
       return;
     }
     const lo = b.near_m ?? (b.valid_m ? b.valid_m[0] : 0), hi = b.far_m ?? (b.valid_m ? b.valid_m[1] ?? max : max);
@@ -674,35 +700,6 @@ function drawRanges() {
     clientNote + apNote + " Grey rule: distances the model covers. ‹ › an open side the model does not reach." : "";
 }
 
-function drawHistory() {
-  const svg = document.getElementById("history");
-  svg.replaceChildren();
-  const devices = visibleDevices();
-  document.getElementById("hist-title").textContent =
-    devices.length === 1 ? `Bearing history · ${devices[0].id}` : "Bearing history · select a device";
-  if (devices.length !== 1 || state.firstT == null) return;
-  const x0 = 30, x1 = 355, y0 = 8, y1 = 140;
-  const span = Math.max(1, state.latestT - state.firstT);
-  const X = t => x0 + (x1 - x0) * (t - state.firstT) / span;
-  const Y = b => y0 + (y1 - y0) * (90 - b) / 180;
-  for (const b of [-90, 0, 90]) {
-    el("line", { x1: x0, y1: Y(b), x2: x1, y2: Y(b), stroke: "var(--grid)" }, svg);
-    el("text", { x: x0 - 4, y: Y(b) + 3, "font-size": 9, fill: "var(--muted)", "text-anchor": "end" }, svg).textContent = `${b}°`;
-  }
-  for (const f of devices[0].fixes) {
-    const sMax = Math.max(...f.hypotheses.map(h => h.strength), 1e-300);
-    const seen = new Set();
-    for (const h of f.hypotheses) {
-      const b = h.bearing_deg ?? h.directions_deg[0];
-      if (seen.has(b)) continue; seen.add(b);
-      el("circle", { cx: X((f.t_first + f.t_last) / 2), cy: Y(b), r: 1.8, fill: estColor(f.estimator),
-        "fill-opacity": Math.max(0.1, h.strength / sMax) }, svg);
-    }
-  }
-  el("text", { x: x0, y: 156, "font-size": 9, fill: "var(--muted)" }, svg).textContent = "capture start";
-  el("text", { x: x1, y: 156, "font-size": 9, fill: "var(--muted)", "text-anchor": "end" }, svg).textContent = `+${fmt(span, 0)} s`;
-}
-
 function drawApSelect() {
   const select = document.getElementById("ap");
   const ap = currentAp();
@@ -715,9 +712,9 @@ function drawApSelect() {
 }
 function drawHeader() {
   drawApSelect();
-  document.getElementById("session").textContent = state.meta.session ? `session ${state.meta.session}` : "";
+  document.getElementById("session").textContent = state.meta.session ? `Session ${state.meta.session}` : "";
   document.getElementById("latest").textContent = state.latestT != null ?
-    `newest data ${new Date(state.latestT * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC · ${state.devices.size} devices` : "no fixes yet";
+    `Newest data ${new Date(state.latestT * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC · ${state.devices.size} devices` : "No bearings yet";
   for (const b of document.querySelectorAll("[data-view]"))
     b.setAttribute("aria-pressed", b.dataset.view === state.view);
   const est = document.getElementById("est");
@@ -731,8 +728,8 @@ function drawHeader() {
   est.replaceChildren();
   for (const n of names.concat(["all"])) {
     const o = document.createElement("option");
-    o.value = n; o.textContent = n === "all" ? "all estimators" :
-      n === "reconciled" ? `reconciled (${counts[n]} segments)` : `${n} (${counts[n]})`;
+    o.value = n; o.textContent = n === "all" ? "All estimators" :
+      n === "reconciled" ? `Reconciled (${counts[n]} segments)` : `${n} (${counts[n]})`;
     o.selected = n === state.est; est.appendChild(o);
   }
   document.getElementById("est-label").hidden = !(state.view === "track" || state.view === "bearing");
@@ -744,13 +741,13 @@ function drawHeader() {
 
 function drawAll() {
   if (!state.viewChosen) state.view = hasPoints() ? "track" : "bearing";
-  drawHeader(); drawMap(); drawLegend(); drawDevices(); drawRanges(); drawHistory(); }
+  drawHeader(); drawMap(); drawLegend(); drawDevices(); drawRanges(); }
 
 function drawLive() {
   const live = document.getElementById("live");
   if (state.lastPoll == null) { live.textContent = ""; return; }
   const since = (Date.now() - state.lastPoll) / 1000;
-  live.textContent = since < 5 ? "live" : `no contact for ${fmt(since, 0)} s`;
+  live.textContent = since < 5 ? "Live" : `No contact for ${fmt(since, 0)} s`;
   live.className = since < 5 ? "meta" : "meta warn";
 }
 
@@ -784,7 +781,7 @@ for (const b of document.querySelectorAll("#scene-group button"))
 document.getElementById("rot").oninput = e => {
   state.rot = Number(e.target.value); document.getElementById("rot-v").textContent = `${state.rot}°`; drawMap();
 };
-fetch("meta").then(r => r.json()).then(m => { state.meta = m; drawHeader(); }).catch(() => {});
+fetch("meta").then(r => r.json()).then(m => { state.meta = m; drawAll(); }).catch(() => {});
 drawAll();
 poll();
 setInterval(poll, 1000);

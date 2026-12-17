@@ -441,6 +441,102 @@ def ap_record(bssid, beacons, beamformers, pass_index, tag):
     }
 
 
+def _station_addresses(ndpas, associations):
+    """
+    {(ap, aid): station address} from successful (Re)Association Responses,
+    and from announcements addressed to a single station, whose receiver
+    address is that station's own.
+    """
+    addresses = {}
+    for record in sorted(associations, key=lambda r: r["t"]):
+        addresses[(record["transmitter"], record["aid"])] = record["station"]
+        addresses[(record["bssid"], record["aid"])] = record["station"]
+    for record in ndpas:
+        if record.get("receiver_individual") and len(record["stations"]) == 1:
+            addresses[(record["transmitter"], record["stations"][0]["aid"])] = record["receiver"]
+    return addresses
+
+
+def sounding_summary(ndpas, associations, reports, pass_index, tag):
+    """
+    Per AP, the soundings it announced since capture start and how many of
+    them the monitor holds a report for, from each station asked.
+
+    Consecutive announcements from one AP with the same token are one
+    sounding announced again, so announcements counts frames and soundings
+    counts those runs. A report answers the sounding from its AP with the
+    same token that precedes it, provided no other sounding from that AP
+    comes between them: a sounding exchange (announcement, NDP, feedback)
+    completes before the AP announces the next one. A report matching no
+    captured sounding in that way is counted under unannounced_reports, an
+    announcement the monitor missed.
+
+    Per station: announced is how many soundings named it, answered how many
+    of those the monitor holds at least one report for, and reports its
+    reports to this AP. A station whose address is not known (no
+    association or single-station announcement seen) is listed by AID.
+    Ranging announcements ask for no beamforming feedback and are left out.
+
+    Cumulative, so the latest record per AP supersedes the earlier ones.
+    """
+    addresses = _station_addresses(ndpas, associations)
+    by_ap = {}
+    for record in sorted(ndpas, key=lambda r: r["t"]):
+        if record["variant"] != "ranging":
+            by_ap.setdefault(record["transmitter"], {"ndpas": [], "reports": []})["ndpas"].append(record)
+    for record in reports:
+        if record.get("sounding_token") is not None:
+            by_ap.setdefault(record["beamformer"], {"ndpas": [], "reports": []})["reports"].append(record)
+
+    summaries = []
+    for ap, held in sorted(by_ap.items()):
+        announced = []                                  # soundings: runs of one token
+        for record in held["ndpas"]:
+            if announced and announced[-1]["sounding_token"] == record["sounding_token"]:
+                run = announced[-1]
+                known = {s_["aid"] for s_ in run["stations"]}
+                run["stations"] += [s_ for s_ in record["stations"] if s_["aid"] not in known]
+                continue
+            announced.append({"t": record["t"], "sounding_token": record["sounding_token"],
+                              "stations": list(record["stations"])})
+        times = [a["t"] for a in announced]
+        answered = [set() for _ in announced]          # station addresses per announcement
+        unannounced = 0
+        per_station = {}
+        for report in sorted(held["reports"], key=lambda r: r["t"]):
+            per_station.setdefault(report["transmitter"], {"announced": 0, "answered": 0,
+                                                           "reports": 0})["reports"] += 1
+            i = int(np.searchsorted(times, report["t"], side="right")) - 1
+            if i >= 0 and announced[i]["sounding_token"] == report["sounding_token"]:
+                answered[i].add(report["transmitter"])
+            else:
+                unannounced += 1
+        for record, answering in zip(announced, answered):
+            for station in record["stations"]:
+                address = addresses.get((ap, station["aid"]), f"aid:{station['aid']}")
+                entry = per_station.setdefault(address, {"announced": 0, "answered": 0,
+                                                         "reports": 0})
+                entry["announced"] += 1
+                entry["answered"] += int(address in answering)
+        variants = {}
+        for record in held["ndpas"]:
+            variants[record["variant"]] = variants.get(record["variant"], 0) + 1
+        span = [r["t"] for r in held["ndpas"] + held["reports"]]
+        summaries.append({
+            "kind": "sounding", "pass": pass_index, "tag": tag, "at": time.time(),
+            "beamformer": ap,
+            "t_first": min(span), "t_last": max(span),
+            "announcements": len(held["ndpas"]),
+            "soundings": len(announced),
+            "variants": variants,
+            "reports": len(held["reports"]),
+            "unannounced_reports": unannounced,
+            "stations": [dict(entry, station=address)
+                         for address, entry in sorted(per_station.items())],
+        })
+    return summaries
+
+
 def _report_format(record):
     """The fields that fix the shape of a report's V-matrix and its subcarriers."""
     return tuple(record.get(k) for k in ("standard", "nr", "nc", "bw", "nsubc", "ng"))
@@ -501,6 +597,10 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     Beacons and Probe Responses are appended per BSSID as "ap" records, each
     covering the frames since that BSSID's previous record (ap_record()).
 
+    The sounding summary per AP (sounding_summary()) goes to its own file,
+    SOUNDING_OUT or sounding.jsonl beside out_path, written for an AP only
+    when it has announcements or reports newer than its previous record.
+
     lag_s is measured against wall clock, so it reads as pipeline lag on a live
     capture and as the recording's age on a replay.
     """
@@ -513,14 +613,20 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     buckets = {}
     beacons = {}
     capabilities = {}
+    ndpas, associations, reports = [], [], []
     latest = None
     for record in observe.read_log(log_prefix):
+        if record.get("kind") == "ndpa":
+            ndpas.append(record)
+        if record.get("kind") == "association":
+            associations.append(record)
         if record.get("kind") in ("beacon", "probe_response"):
             beacons.setdefault(record["bssid"], []).append(record)
         if record.get("kind") == "power_capability":
             capabilities[record["transmitter"]] = record
         if record.get("kind") == "bfi":
             buckets.setdefault(record["bucket"], []).append(record)
+            reports.append(record)
             if latest is None or record["t"] > latest:
                 latest = record["t"]
     buckets = split_by_format(buckets)
@@ -591,14 +697,46 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
             written += 1
     solve_s = time.perf_counter() - mark
 
+    sounding_path = (os.environ.get("SOUNDING_OUT")
+                     or os.path.join(os.path.dirname(os.path.abspath(out_path)),
+                                     "sounding.jsonl"))
+    sounded = write_sounding(sounding_path, ndpas, associations, reports,
+                             pass_index, tag)
+
     timing = {
         "read_s": read_s,
         "solve_s": solve_s,
         "total_s": time.perf_counter() - started,
         "lag_s": (time.time() - latest) if latest is not None else None,
         "estimator_runs": per_estimator,
+        "sounding": sounded,
     }
     return out_path, written, timing
+
+
+def write_sounding(path, ndpas, associations, reports, pass_index, tag):
+    """
+    Append the sounding summary of each AP with anything newer than its
+    previous record in path. Returns {ap: [soundings, unannounced reports]}
+    for the APs written.
+    """
+    previous = {}
+    if os.path.exists(path):
+        with open(path) as handle:
+            for line in handle:
+                if line.strip():
+                    entry = json.loads(line)
+                    previous[entry["beamformer"]] = entry["t_last"]
+    written = {}
+    summaries = sounding_summary(ndpas, associations, reports, pass_index, tag)
+    with open(path, "a") as handle:
+        for summary in summaries:
+            if summary["t_last"] <= previous.get(summary["beamformer"], -np.inf):
+                continue
+            handle.write(json.dumps(summary) + "\n")
+            written[summary["beamformer"]] = [summary["soundings"],
+                                              summary["unannounced_reports"]]
+    return written
 
 
 def report(solve_path, stream=sys.stdout):
@@ -661,7 +799,7 @@ def report(solve_path, stream=sys.stdout):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("usage: dispatch.py <log_prefix> [site.json] [max_reports]\n"
-              "  env: SOLVE_OUT, SOLVE_REPORT, TIMING_LOG, LIVE_ESTIMATORS, "
+              "  env: SOLVE_OUT, SOUNDING_OUT, SOLVE_REPORT, TIMING_LOG, LIVE_ESTIMATORS, "
               "MIN_REPORTS_<ESTIMATOR>",
               file=sys.stderr)
         raise SystemExit(2)
@@ -673,6 +811,9 @@ if __name__ == "__main__":
           f"   read={timing['read_s'] * 1e3:.0f}ms"
           f" solve={timing['solve_s'] * 1e3:.0f}ms"
           f" total={timing['total_s'] * 1e3:.0f}ms{lag}")
+    for ap, (soundings, unannounced) in timing["sounding"].items():
+        print(f"[stage3] sounding {ap}: {soundings} soundings announced, "
+              f"{unannounced} reports without a captured announcement")
     timing_path = os.environ.get("TIMING_LOG")
     if timing_path:
         with open(timing_path, "a") as handle:

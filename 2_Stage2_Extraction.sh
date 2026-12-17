@@ -11,6 +11,7 @@ mkdir -p "$SESSION_DIR/stage1" "$SESSION_DIR/stage2" "$SESSION_DIR/stage3" "$SES
 LOG_PREFIX="$SESSION_DIR/stage2/observe"
 SOLVE_OUT="$SESSION_DIR/stage3/solve.jsonl"
 export SOLVE_OUT
+export SOUNDING_OUT="$SESSION_DIR/stage3/sounding.jsonl"
 TIMING_LOG="$SESSION_DIR/timing.jsonl"
 PIPELINE_LOG="$SESSION_DIR/pipeline.log"
 export TIMING_LOG
