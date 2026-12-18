@@ -21,6 +21,7 @@ later calibrated run able to test it.
 """
 import json
 import os
+import pickle
 import sys
 import time
 
@@ -537,39 +538,242 @@ def sounding_summary(ndpas, associations, reports, pass_index, tag):
     return summaries
 
 
+def sounding_tally():
+    """
+    Running state of sounding_summary() for a log read in parts: feed each new
+    part to tally_add(), read the summaries with tally_summaries().
+
+    The log is appended in capture order, so a part's records are no older
+    than the previous part's. A sounding then takes no station or report
+    after a later sounding from its AP exists, and is folded into counts;
+    only each AP's latest sounding stays open. Station addresses are resolved
+    when the summaries are read, as in sounding_summary().
+    """
+    return {"associations": {}, "announced_to": {}, "aps": {}}
+
+
+def _tally_ap():
+    return {"open": None, "soundings": 0, "announcements": 0, "variants": {},
+            "reports": 0, "unannounced": 0, "t_first": None, "t_last": None,
+            "named": {}, "answered": {}, "station_reports": {}}
+
+
+def _tally_fold(ap, run):
+    """Count one closed sounding: per AID how often it was named, and per
+    (AID, station) how often that station answered a sounding naming it."""
+    for station in run["stations"]:
+        aid = station["aid"]
+        ap["named"][aid] = ap["named"].get(aid, 0) + 1
+        for address in run["answering"]:
+            ap["answered"][(aid, address)] = ap["answered"].get((aid, address), 0) + 1
+
+
+def tally_add(tally, ndpas, associations, reports):
+    """Add the next part of the log to a sounding_tally()."""
+    for record in sorted(associations, key=lambda r: r["t"]):
+        tally["associations"][(record["transmitter"], record["aid"])] = record["station"]
+        tally["associations"][(record["bssid"], record["aid"])] = record["station"]
+    for record in ndpas:
+        if record.get("receiver_individual") and len(record["stations"]) == 1:
+            tally["announced_to"][(record["transmitter"],
+                                   record["stations"][0]["aid"])] = record["receiver"]
+    held = {}
+    for record in sorted(ndpas, key=lambda r: r["t"]):
+        if record["variant"] != "ranging":
+            held.setdefault(record["transmitter"], {"ndpas": [], "reports": []})["ndpas"].append(record)
+    for record in reports:
+        if record.get("sounding_token") is not None:
+            held.setdefault(record["beamformer"], {"ndpas": [], "reports": []})["reports"].append(record)
+    for address, part in held.items():
+        ap = tally["aps"].setdefault(address, _tally_ap())
+        runs = [ap["open"]] if ap["open"] else []
+        for record in part["ndpas"]:
+            ap["announcements"] += 1
+            ap["variants"][record["variant"]] = ap["variants"].get(record["variant"], 0) + 1
+            if runs and runs[-1]["sounding_token"] == record["sounding_token"]:
+                known = {s_["aid"] for s_ in runs[-1]["stations"]}
+                runs[-1]["stations"] += [s_ for s_ in record["stations"] if s_["aid"] not in known]
+                continue
+            runs.append({"t": record["t"], "sounding_token": record["sounding_token"],
+                         "stations": list(record["stations"]), "answering": set()})
+            ap["soundings"] += 1
+        times = np.array([r["t"] for r in runs])
+        for report in sorted(part["reports"], key=lambda r: r["t"]):
+            ap["reports"] += 1
+            ap["station_reports"][report["transmitter"]] = (
+                ap["station_reports"].get(report["transmitter"], 0) + 1)
+            i = int(np.searchsorted(times, report["t"], side="right")) - 1
+            if i >= 0 and runs[i]["sounding_token"] == report["sounding_token"]:
+                runs[i]["answering"].add(report["transmitter"])
+            else:
+                ap["unannounced"] += 1
+        for run in runs[:-1]:
+            _tally_fold(ap, run)
+        ap["open"] = runs[-1] if runs else None
+        span = [r["t"] for r in part["ndpas"] + part["reports"]]
+        ap["t_first"] = min(span + ([ap["t_first"]] if ap["t_first"] is not None else []))
+        ap["t_last"] = max(span + ([ap["t_last"]] if ap["t_last"] is not None else []))
+
+
+def tally_summaries(tally, pass_index, tag):
+    """The records sounding_summary() gives for everything added so far."""
+    addresses = dict(tally["associations"])
+    addresses.update(tally["announced_to"])
+    summaries = []
+    for address, ap in sorted(tally["aps"].items()):
+        counts = {"named": dict(ap["named"]), "answered": dict(ap["answered"])}
+        if ap["open"]:
+            _tally_fold(counts, ap["open"])
+        per_station = {}
+        for station, n in ap["station_reports"].items():
+            per_station.setdefault(station, {"announced": 0, "answered": 0,
+                                             "reports": 0})["reports"] += n
+        for aid, n in counts["named"].items():
+            station = addresses.get((address, aid), f"aid:{aid}")
+            entry = per_station.setdefault(station, {"announced": 0, "answered": 0,
+                                                     "reports": 0})
+            entry["announced"] += n
+            entry["answered"] += counts["answered"].get((aid, station), 0)
+        summaries.append({
+            "kind": "sounding", "pass": pass_index, "tag": tag, "at": time.time(),
+            "beamformer": address,
+            "t_first": ap["t_first"], "t_last": ap["t_last"],
+            "announcements": ap["announcements"],
+            "soundings": ap["soundings"],
+            "variants": ap["variants"],
+            "reports": ap["reports"],
+            "unannounced_reports": ap["unannounced"],
+            "stations": [dict(entry, station=station)
+                         for station, entry in sorted(per_station.items())],
+        })
+    return summaries
+
+
 def _report_format(record):
     """The fields that fix the shape of a report's V-matrix and its subcarriers."""
     return tuple(record.get(k) for k in ("standard", "nr", "nc", "bw", "nsubc", "ng"))
 
 
-def split_by_format(buckets):
+_STATE_VERSION = 1
+
+
+def _new_state(log_prefix, live):
+    return {"version": _STATE_VERSION, "log": os.path.abspath(log_prefix + ".jsonl"),
+            "live": sorted(live), "offset": 0, "solve_size": 0,
+            "nominal": {}, "raw": {}, "buckets": {}, "count": {}, "beamformer": {},
+            "beacons": {}, "capabilities": {}, "latest": None,
+            "sounding": sounding_tally()}
+
+
+def _load_state(path, log_prefix, out_path, live):
     """
-    Split each bucket so that every report in it has the same format.
+    The state the previous pass saved, or a fresh one that reads the log from
+    its start. The saved state is used only when it belongs to this log, the
+    log has not shrunk, the live estimators are the same, and out_path has
+    exactly the size the previous pass left: the reports the state no longer
+    holds are those that out_path's outputs cover.
+    """
+    fresh = _new_state(log_prefix, live)
+    try:
+        with open(path, "rb") as handle:
+            state = pickle.load(handle)
+    except (OSError, pickle.UnpicklingError, EOFError, AttributeError):
+        return fresh
+    solve_size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+    log_size = os.path.getsize(fresh["log"]) if os.path.exists(fresh["log"]) else 0
+    if (state.get("version") != _STATE_VERSION or state.get("log") != fresh["log"]
+            or state.get("live") != fresh["live"] or state.get("offset", 0) > log_size
+            or state.get("solve_size") != solve_size):
+        return fresh
+    return state
+
+
+def _save_state(path, state, out_path):
+    state["solve_size"] = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+    temporary = path + ".tmp"
+    with open(temporary, "wb") as handle:
+        pickle.dump(state, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(temporary, path)
+
+
+def _read_new(state, log_prefix):
+    """Add the complete lines appended to the log since state["offset"]."""
+    if not os.path.exists(state["log"]):
+        return
+    with open(state["log"], "rb") as log:
+        log.seek(state["offset"])
+        data = log.read()
+    end = data.rfind(b"\n") + 1
+    state["offset"] += end
+    ndpas, associations, reports = [], [], []
+    for line in data[:end].splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        record = json.loads(line)
+        kind = record.get("kind")
+        if kind == "ndpa":
+            ndpas.append(record)
+        elif kind == "association":
+            associations.append(record)
+        elif kind in ("beacon", "probe_response"):
+            state["beacons"].setdefault(record["bssid"], []).append(record)
+        elif kind == "power_capability":
+            state["capabilities"][record["transmitter"]] = record
+        elif kind == "bfi":
+            reports.append(record)
+            _add_report(state, record)
+            if state["latest"] is None or record["t"] > state["latest"]:
+                state["latest"] = record["t"]
+    tally_add(state["sounding"], ndpas, associations, reports)
+
+
+def _add_report(state, record):
+    """
+    File one report under a bucket whose reports all have one format.
 
     The bucket key carries the transmitter, the beamformer, Nr x Nc and the
     bandwidth, but not the subcarrier grouping or the standard, so reports that
     share a key can differ in subcarrier count, and those cannot be stacked.
     Reports in the format of the bucket's earliest report at the key's
-    bandwidth keep the bucket's key. Every other format becomes a bucket of its
-    own, keyed "<key prefix>@<bw>/<standard>/<nsubc>/ng<ng>", so its reports are
-    solved like any other bucket rather than dropped. The earliest report never
-    changes in an append-only log, so a report keeps its bucket from pass to
-    pass.
+    bandwidth keep the bucket's key (state["nominal"]). Every other format
+    becomes a bucket of its own, keyed "<key prefix>@<bw>/<standard>/<nsubc>/
+    ng<ng>", so its reports are solved like any other bucket rather than
+    dropped. The earliest report never changes in an append-only log, so a
+    report keeps its bucket from pass to pass.
     """
-    split = {}
-    for key, records in buckets.items():
-        prefix, _, key_bw = key.rpartition("@")
-        nominal = next((_report_format(r) for r in records if str(r.get("bw")) == key_bw),
-                       None)
-        for record in records:
-            fmt = _report_format(record)
-            if fmt == nominal:
-                split.setdefault(key, []).append(record)
-                continue
-            sub = (f"{prefix}@{record.get('bw')}/{record.get('standard')}/"
-                   f"{record.get('nsubc')}/ng{record.get('ng')}")
-            split.setdefault(sub, []).append(dict(record, bucket=sub))
-    return split
+    key = record_key = record["bucket"]
+    prefix, _, key_bw = key.rpartition("@")
+    fmt = _report_format(record)
+    if key not in state["nominal"] or state["nominal"][key] is None:
+        state["nominal"][key] = fmt if str(record.get("bw")) == key_bw else None
+    if fmt != state["nominal"][key]:
+        key = (f"{prefix}@{record.get('bw')}/{record.get('standard')}/"
+               f"{record.get('nsubc')}/ng{record.get('ng')}")
+        record = dict(record, bucket=key)
+    state["buckets"].setdefault(key, []).append(record)
+    state["count"][key] = state["count"].get(key, 0) + 1
+    state["beamformer"].setdefault(key, record["beamformer"])
+    state["raw"].setdefault(key, record_key)
+
+
+def _prune(state, since, ap_seen, live):
+    """Drop reports no live estimator can still use and frames already in an
+    "ap" record."""
+    for key, records in state["buckets"].items():
+        emitted = since.get(key, {})
+        oldest = min((emitted.get(name, -np.inf) for name in live), default=np.inf)
+        state["buckets"][key] = [r for r in records if r["t"] > oldest]
+    for bssid, frames in state["beacons"].items():
+        state["beacons"][bssid] = [b for b in frames if b["t"] > ap_seen.get(bssid, -np.inf)]
+
+
+def _bucket_view(state):
+    """The buckets grouped by the bucket key they were split from, in order of
+    first appearance, so equal-count buckets keep their order from pass to
+    pass."""
+    return {key: state["buckets"][key] for raw in state["nominal"]
+            for key in state["buckets"] if state["raw"][key] == raw}
 
 
 def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
@@ -578,8 +782,16 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     Run Stage 3 over every bucket in the log and append the results.
 
     Returns (path, bucket count, timing). Timing separates reading the log from
-    solving it: the read grows with the whole session's history, the solve with
-    the bucket count and each estimator's grid.
+    solving it: the read covers the records appended since the previous pass,
+    the solve grows with the bucket count and each estimator's grid.
+
+    The log is read from where the previous pass stopped. What a later pass
+    needs from earlier records is kept in a state file, DISPATCH_STATE or
+    dispatch_state.pkl beside out_path (_load_state()): per bucket the reports
+    still pending for some live estimator, per BSSID the frames after its
+    latest "ap" record, the latest power capability per client, and the
+    running sounding tally. A pass gives the same records as reading the
+    whole log would.
 
     Each estimator carries its own pending reports per bucket: those after the
     t_last of its previous output in out_path. It runs once they meet its
@@ -597,7 +809,7 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     Beacons and Probe Responses are appended per BSSID as "ap" records, each
     covering the frames since that BSSID's previous record (ap_record()).
 
-    The sounding summary per AP (sounding_summary()) goes to its own file,
+    The sounding summary per AP (tally_summaries()) goes to its own file,
     SOUNDING_OUT or sounding.jsonl beside out_path, written for an AP only
     when it has announcements or reports newer than its previous record.
 
@@ -608,29 +820,6 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     gates = report_gates()
     live = live_estimators()
     site = load_site(site_path)
-
-    mark = time.perf_counter()
-    buckets = {}
-    beacons = {}
-    capabilities = {}
-    ndpas, associations, reports = [], [], []
-    latest = None
-    for record in observe.read_log(log_prefix):
-        if record.get("kind") == "ndpa":
-            ndpas.append(record)
-        if record.get("kind") == "association":
-            associations.append(record)
-        if record.get("kind") in ("beacon", "probe_response"):
-            beacons.setdefault(record["bssid"], []).append(record)
-        if record.get("kind") == "power_capability":
-            capabilities[record["transmitter"]] = record
-        if record.get("kind") == "bfi":
-            buckets.setdefault(record["bucket"], []).append(record)
-            reports.append(record)
-            if latest is None or record["t"] > latest:
-                latest = record["t"]
-    buckets = split_by_format(buckets)
-    read_s = time.perf_counter() - mark
 
     out_path = out_path or os.environ.get("SOLVE_OUT") or (log_prefix + ".solve.jsonl")
     pass_index = 0
@@ -657,10 +846,23 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
                             and result.get("role", "primary") == "primary"):
                         emitted[result["estimator"]] = max(
                             emitted.get(result["estimator"], -np.inf), result["t_last"])
+
+    mark = time.perf_counter()
+    state_path = os.environ.get("DISPATCH_STATE") or os.path.join(
+        os.path.dirname(os.path.abspath(out_path)), "dispatch_state.pkl")
+    state = _load_state(state_path, log_prefix, out_path, live)
+    _read_new(state, log_prefix)
+    _prune(state, since, ap_seen, live)
+    buckets = _bucket_view(state)
+    beacons = state["beacons"]
+    capabilities = state["capabilities"]
+    latest = state["latest"]
+    read_s = time.perf_counter() - mark
+
     written = 0
     per_estimator = {}
     mark = time.perf_counter()
-    beamformers = {records[0]["beamformer"] for records in buckets.values()}
+    beamformers = {state["beamformer"][key] for key in buckets}
     with open(out_path, "a") as handle:
         for bssid in sorted(beacons):
             fresh = sorted((b for b in beacons[bssid] if b["t"] > ap_seen.get(bssid, -np.inf)),
@@ -668,7 +870,7 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
             if fresh:
                 handle.write(json.dumps(ap_record(bssid, fresh, beamformers, pass_index,
                                                   tag)) + "\n")
-        for key in sorted(buckets, key=lambda k: -len(buckets[k])):
+        for key in sorted(buckets, key=lambda k: -state["count"][k]):
             emitted = since.get(key, {})
             oldest = min((emitted.get(name, -np.inf) for name in live), default=np.inf)
             pending = [r for r in buckets[key] if r["t"] > oldest]
@@ -700,8 +902,9 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     sounding_path = (os.environ.get("SOUNDING_OUT")
                      or os.path.join(os.path.dirname(os.path.abspath(out_path)),
                                      "sounding.jsonl"))
-    sounded = write_sounding(sounding_path, ndpas, associations, reports,
-                             pass_index, tag)
+    sounded = write_sounding(sounding_path,
+                             tally_summaries(state["sounding"], pass_index, tag))
+    _save_state(state_path, state, out_path)
 
     timing = {
         "read_s": read_s,
@@ -714,10 +917,10 @@ def solve(log_prefix, site_path=None, max_reports=None, out_path=None,
     return out_path, written, timing
 
 
-def write_sounding(path, ndpas, associations, reports, pass_index, tag):
+def write_sounding(path, summaries):
     """
-    Append the sounding summary of each AP with anything newer than its
-    previous record in path. Returns {ap: [soundings, unannounced reports]}
+    Append the sounding summary (tally_summaries()) of each AP with anything
+    newer than its previous record in path. Returns {ap: [soundings, unannounced reports]}
     for the APs written.
     """
     previous = {}
@@ -728,7 +931,6 @@ def write_sounding(path, ndpas, associations, reports, pass_index, tag):
                     entry = json.loads(line)
                     previous[entry["beamformer"]] = entry["t_last"]
     written = {}
-    summaries = sounding_summary(ndpas, associations, reports, pass_index, tag)
     with open(path, "a") as handle:
         for summary in summaries:
             if summary["t_last"] <= previous.get(summary["beamformer"], -np.inf):

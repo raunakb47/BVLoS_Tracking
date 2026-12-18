@@ -123,6 +123,7 @@ repository:
 | `stage2/observe.jsonl` + binary sidecar | observables per report and frame |
 | `stage3/solve.jsonl`, `solve.txt` | bearings per estimator and slice, with facts and client RSSI |
 | `stage3/sounding.jsonl` | per AP: soundings announced, and per station how many the monitor holds a report for |
+| `stage3/dispatch_state.pkl` | Stage 3's place in the log and what later passes need from earlier records; rebuilt from the log when missing |
 | `stage4/locate.jsonl` | range bands, anchor-relative angles, candidate positions |
 | `stage4/segments.jsonl` | reconciled segments: step, bearing, state |
 | `timing.jsonl`, `pipeline.log` | per-stage timing and log |
