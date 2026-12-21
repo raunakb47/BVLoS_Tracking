@@ -142,9 +142,11 @@ on its own against any session directory:
 python3 render.py <session_dir> 8765
 ```
 
-The Pipeline panel on the right shows what the watcher prints per chunk: the
-latest chunk's frame counts and stage timing, each chunk's time from arrival to
-Stage 4 complete split by stage against `CHUNK_TIME`, the lag from the newest
-frame to its bearing, medians and maxima over the session, the sounding tally
-per AP, and tcpdump's packet counters. Stage 1 appends those counters, one line
-per tcpdump run, to `CAPTURE_LOG` (default `WATCH_DIR/capture.log`).
+The main panel has four views (Trajectory, Bearing track, Rays, AP array),
+each opening with a box that states what it shows. The side panel has four
+tabs: Devices, Ranges, Latency (each chunk's time from arrival to Stage 4
+complete split by stage against `CHUNK_TIME`, the lag from the newest frame to
+its bearing, medians and maxima over the session) and Capture (the latest
+chunk's frame counts and stage timing, the sounding tally per AP, and
+tcpdump's packet counters). Stage 1 appends those counters, one line per
+capture session, to `CAPTURE_LOG` (default `WATCH_DIR/capture.log`).

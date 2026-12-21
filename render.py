@@ -15,7 +15,7 @@ pipeline's timing log and capture counters for its Pipeline panel.
                           chunk's arrival-to-Stage-4 time
   GET /capture?from=N     the same for Stage 1's CAPTURE_LOG (default
                           WATCH_DIR/capture.log): tcpdump's packet counters,
-                          one line per tcpdump run
+                          one line per capture session
   GET /meta               session name, the ranging settings, the estimator
                           groups and live estimators in force, and CHUNK_TIME
 
