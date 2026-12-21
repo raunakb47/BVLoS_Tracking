@@ -18,6 +18,9 @@ export TIMING_LOG
 export SOLVE_REPORT="$SESSION_DIR/stage3/solve.txt"
 
 echo "[*] Stage 2-4 watcher on $WATCH_DIR -> $SESSION_DIR"
+# The watcher's start, so the live view shows only the capture counters
+# (Stage 1's CAPTURE_LOG) of tcpdump runs that ended during this session.
+echo "{\"stage\":\"watcher\",\"started\":$(date +%s)}" >> "$TIMING_LOG"
 
 # The host's regulatory domain: the transmit ceiling ranging falls back to
 # when no captured Beacon states one. Recorded once; on a replay it is the

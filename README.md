@@ -126,7 +126,7 @@ repository:
 | `stage3/dispatch_state.pkl` | Stage 3's place in the log and what later passes need from earlier records; rebuilt from the log when missing |
 | `stage4/locate.jsonl` | range bands, anchor-relative angles, candidate positions |
 | `stage4/segments.jsonl` | reconciled segments: step, bearing, state |
-| `timing.jsonl`, `pipeline.log` | per-stage timing and log |
+| `timing.jsonl`, `pipeline.log` | per-chunk frame counts and per-stage timing (Stages 2 to 4), and the log |
 
 ```bash
 cd BVLoS_Tracking
@@ -141,3 +141,12 @@ on its own against any session directory:
 ```bash
 python3 render.py <session_dir> 8765
 ```
+
+The main panel has four views (Trajectory, Bearing track, Rays, AP array),
+each opening with a box that states what it shows. The side panel has four
+tabs: Devices, Ranges, Latency (each chunk's time from arrival to Stage 4
+complete split by stage against `CHUNK_TIME`, the lag from the newest frame to
+its bearing, medians and maxima over the session) and Capture (the latest
+chunk's frame counts and stage timing, the sounding tally per AP, and
+tcpdump's packet counters). Stage 1 appends those counters, one line per
+capture session, to `CAPTURE_LOG` (default `WATCH_DIR/capture.log`).
