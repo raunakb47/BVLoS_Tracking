@@ -64,6 +64,7 @@ is set (locate.anchor_points), from the leading bearing(s) and the anchor's.
 import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -409,7 +410,14 @@ if __name__ == "__main__":
         print("usage: confidence.py <solve.jsonl> <session_dir>\n"
               "  env: ANCHOR_MAC, PATH_LOSS_MODEL, RANGE_SIGMA_K, CONF_GROUPS,\n"
               "       CONF_TOLERANCE_FACTOR, CONF_SUPPORT_DB, CONF_REVISION,\n"
-              "       CONF_REVISION_WHEN", file=sys.stderr)
+              "       CONF_REVISION_WHEN, TIMING_LOG", file=sys.stderr)
         raise SystemExit(2)
+    started = time.perf_counter()
     path, count = reconcile(sys.argv[1], sys.argv[2])
-    print(f"[stage4] {count} segment records -> {path}")
+    total_s = time.perf_counter() - started
+    print(f"[stage4] {count} segment records -> {path}   total={total_s * 1e3:.0f}ms")
+    timing_path = os.environ.get("TIMING_LOG")
+    if timing_path:
+        with open(timing_path, "a") as handle:
+            handle.write(json.dumps({"stage": 4, "output": "segments", "records": count,
+                                     "timing": {"total_s": total_s}}) + "\n")

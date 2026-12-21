@@ -50,11 +50,30 @@ if iw dev "$CAPTURE_INTERFACE" info | grep -q "type monitor"; then
     echo "[*] ${CAPTURE_INTERFACE} already in monitor mode; tcpdump runs without -I."
 fi
 
+# tcpdump prints its packet counters (captured, received by filter, dropped
+# by kernel) on exit. Each run's counters are also appended as one JSON line
+# to CAPTURE_LOG, which the live view reads.
+CAPTURE_LOG="${CAPTURE_LOG:-$WATCH_DIR/capture.log}"
+STATS=$(mktemp)
+trap 'rm -f "$STATS"' EXIT
+
 echo "[*] Starting capture (auto-restarts on exit, e.g. hitting the -W file cap)."
+echo "[*] Capture counters per tcpdump run -> $CAPTURE_LOG"
 while true; do
+    STARTED=$(date +%s)
     sudo tcpdump -i "$CAPTURE_INTERFACE" $RFMON_FLAG -s 0 -G "$CHUNK_TIME" -W 60 \
-        -w "$WATCH_DIR/chunk_%s.pcap" "$CAPTURE_FILTER"
+        -w "$WATCH_DIR/chunk_%s.pcap" "$CAPTURE_FILTER" 2> >(tee "$STATS" >&2)
     EXIT_CODE=$?
+    wait $!
+    awk -v started="$STARTED" -v ended="$(date +%s)" -v code="$EXIT_CODE" '
+        / packets captured$/              { captured = $1 }
+        / packets received by filter$/    { received = $1 }
+        / packets dropped by kernel$/     { dropped = $1 }
+        /Maximum file limit reached/      { limit = 1 }
+        END { printf "{\"started\":%d,\"ended\":%d,\"exit\":%d,\"captured\":%d," \
+                     "\"received\":%d,\"dropped\":%d,\"file_limit\":%s}\n",
+                     started, ended, code, captured, received, dropped,
+                     limit ? "true" : "false" }' "$STATS" >> "$CAPTURE_LOG"
     echo "[!] tcpdump exited (code $EXIT_CODE) -- restarting in 1s." >&2
     sleep 1
 done

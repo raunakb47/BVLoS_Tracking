@@ -35,6 +35,7 @@ resumes after the last line it processed.
 import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -273,7 +274,14 @@ def locate(solve_path, session_dir, environ=None):
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("usage: locate.py <solve.jsonl> <session_dir>\n"
-              "  env: ANCHOR_MAC, PATH_LOSS_MODEL, RANGE_SIGMA_K", file=sys.stderr)
+              "  env: ANCHOR_MAC, PATH_LOSS_MODEL, RANGE_SIGMA_K, TIMING_LOG", file=sys.stderr)
         raise SystemExit(2)
+    started = time.perf_counter()
     path, count = locate(sys.argv[1], sys.argv[2])
-    print(f"[stage4] {count} records -> {path}")
+    total_s = time.perf_counter() - started
+    print(f"[stage4] {count} records -> {path}   total={total_s * 1e3:.0f}ms")
+    timing_path = os.environ.get("TIMING_LOG")
+    if timing_path:
+        with open(timing_path, "a") as handle:
+            handle.write(json.dumps({"stage": 4, "output": "locate", "records": count,
+                                     "timing": {"total_s": total_s}}) + "\n")
