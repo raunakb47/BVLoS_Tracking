@@ -86,11 +86,17 @@ select { font: inherit; padding: 3px 6px; border: 1px solid var(--line); border-
 [hidden] { display: none !important; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 14px; color: var(--ink); margin-top: 12px;
   padding-top: 10px; border-top: 1px solid var(--grid); }
+.legend b { font-weight: 600; }
+.card > .legend { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--grid); border-radius: 8px; }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend i { display: inline-block; width: 22px; height: 5px; border-radius: 2px; }
 .legend i.dot { width: 12px; height: 12px; border-radius: 50%; }
 .legend i.ring { width: 14px; height: 14px; border-radius: 50%; background: none !important; border: 2px solid var(--ink); }
 .legend i.hollow { width: 12px; height: 12px; border-radius: 50%; background: none !important; border: 2px solid var(--muted); }
+.legend i.faint { opacity: 0.25; }
+.legend i.dash.grey { border-top-color: var(--muted); }
+.legend i.thick { height: 7px; }
+.legend i.thin { height: 2px; }
 .legend i.tick { width: 3px; height: 14px; }
 .legend i.dash { height: 0; border-top: 2px dashed var(--warn); background: none !important; }
 .hint { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
@@ -139,9 +145,9 @@ tr.dev[aria-selected="true"] td { background: var(--info-bg); }
       </div>
       <label id="rot-label">Rotate <input id="rot" type="range" min="0" max="359" value="0"> <span id="rot-v">0°</span></label>
     </div>
+    <div class="legend" id="legend"></div>
     <svg id="map" viewBox="-110 -110 220 220" role="img" aria-label="Stage 4 map"></svg>
     <svg id="track" viewBox="0 0 640 400" role="img" aria-label="Bearing track" hidden></svg>
-    <div class="legend" id="legend"></div>
   </div>
   <div class="side card">
     <div class="tabs" role="tablist" aria-label="Panels">
@@ -656,10 +662,14 @@ function legendItem(box, cls, colour, text) {
   if (colour) i.style.background = colour;
   span.append(i, text); box.appendChild(span);
 }
+function legendTitle(box, text) {
+  const b = document.createElement("b"); b.textContent = text; box.appendChild(b);
+}
 function drawLegend() {
   const box = document.getElementById("legend");
   box.replaceChildren();
   const dots = state.view === "track" || state.view === "bearing";
+  legendTitle(box, state.est === "reconciled" && dots ? "Colour: estimator agreement" : "Colour: estimator");
   if (state.est === "reconciled" && dots) {
     const total = confGroups().size || 3;
     legendItem(box, "dot", stepColor(total), `All ${total} estimator groups agree`);
@@ -670,6 +680,12 @@ function drawLegend() {
     for (const d of state.devices.values()) for (const e of Object.keys(d.latest)) seen.add(e);
     for (const e of EST_ORDER.filter(x => seen.has(x)).concat([...seen].filter(x => !EST_ORDER.includes(x))))
       legendItem(box, dots ? "dot" : null, estColor(e), estName(e));
+  }
+  if (!dots) {
+    legendItem(box, "faint", "var(--ink)", "Faint: weaker candidate direction");
+    if (state.view === "anchor") legendItem(box, "thick", "var(--ink)", "Thick: also matches the client's distance");
+    legendItem(box, state.view === "anchor" ? "dash" : "dash grey", null, state.view === "anchor" ? "AP to monitor" : "0°, straight out from the array");
+    if (state.view === "array") legendItem(box, "tick", "var(--ap)", "Array axis");
   }
   if (state.view === "track") {
     legendItem(box, "ring", null, "Newest position");
